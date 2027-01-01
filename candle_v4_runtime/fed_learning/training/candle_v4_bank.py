@@ -42,7 +42,8 @@ def fuse_scoped(native, scores, thresholds, classes, expert_tasks, predicted_tas
     native=np.asarray(native)
     routes=np.asarray(predicted_tasks)
     tasks=np.asarray(expert_tasks)
-    if routes.shape!=(len(native),) or routes.dtype.kind not in 'iu' or np.any((routes<-1)|(routes>5)):
+    if routes.ndim == 1 and (routes.shape != (len(native),) or routes.dtype.kind not in 'iu'
+                            or np.any((routes < -1) | (routes > 5))):
         raise ValueError('Expected one predicted task ID 0..5, or -1 for native fallback, per input')
     if tasks.shape!=(len(classes),) or tasks.dtype.kind not in 'iu' or np.any((tasks<0)|(tasks>5)):
         raise ValueError('Invalid expert birth-task metadata')
@@ -52,22 +53,34 @@ def fuse_scoped(native, scores, thresholds, classes, expert_tasks, predicted_tas
     thresholds=np.asarray(thresholds)
     if thresholds.shape!=(len(classes),) or not np.all(thresholds==.5):
         raise ValueError('Scoped fusion requires fixed threshold 0.5')
+    if routes.ndim != 1:
+        from .denice_v6 import gated_scores
+        return fuse(native,gated_scores(native,scores,classes,tasks,routes),thresholds,classes)
     return fuse(native,np.where(routes[:,None]==tasks[None,:],scores,-1.),thresholds,classes)
 
 
-def base_predictions(model, detector, x, seen_classes, return_episodes=False):
+def base_predictions(model, detector, x, seen_classes, return_episodes=False,
+                     policy='pred_hard', oracle_episodes=None):
     from .denice_eval import _denice_routed_logits_with_episodes
     modes = [(module, module.training) for module in model.modules()]
     device = next(model.parameters()).device; model.eval(); predictions=[];episodes=[]
     try:
         with torch.no_grad():
             for start in range(0, len(x), 512):
+                batches = []
+                oracle = None if oracle_episodes is None else oracle_episodes[start:start+512]
                 logits,ep = _denice_routed_logits_with_episodes(model,x[start:start+512].to(device),
-                    detector,seen_classes,str(device),inference_policy='pred_hard')
+                    detector,seen_classes,str(device),inference_policy=policy,
+                    candidate_batches=batches,oracle_episodes=oracle)
                 predictions.extend(logits.argmax(1).cpu().tolist())
                 if return_episodes:
                     # A detector with no task profile follows native fallback only.
-                    episodes.extend(np.full(len(logits),-1,dtype=np.int64).tolist() if ep is None else np.asarray(ep).tolist())
+                    if policy == 'margin_top2':
+                        episodes.extend(batches[0] if batches else np.full((len(logits),2),-1))
+                    elif policy == 'oracle_hard':
+                        episodes.extend(oracle)
+                    else:
+                        episodes.extend(np.full(len(logits),-1,dtype=np.int64).tolist() if ep is None else np.asarray(ep).tolist())
     finally:
         for module, mode in modes: module.training=mode
     predictions=np.asarray(predictions,dtype=np.int64)

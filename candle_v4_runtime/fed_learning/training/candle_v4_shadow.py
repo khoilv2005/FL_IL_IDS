@@ -79,10 +79,18 @@ class ShadowService:
             history=self.history, expired=self.expired))
 
     def send(self, kind, message):
+        from . import candle_cost_log as _cost
         raw = pickle.dumps(message, protocol=5)
         if self.bytes + len(raw) > self.spec.get('wire_budget', 128 * 1024**2):
             raise RuntimeError('Shadow wire budget exhausted; no partial native commit')
         self.bytes += len(raw); self.messages += 1; self.by_kind[kind] += len(raw)
+        if kind in ('coverage_reference', 'coverage_gradient'):
+            receiver = message['identity']['receiver']
+            contributor = message['contributor']
+            if kind == 'coverage_reference':
+                _cost.packet('expert_reference', receiver, contributor, len(raw))
+            else:
+                _cost.packet('expert_gradient', contributor, receiver, len(raw))
         return pickle.loads(raw)
 
     def data(self, client):

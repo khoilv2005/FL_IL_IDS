@@ -1,5 +1,7 @@
 """Development variant: add missing negative classes from authorized live peers."""
 from collections import Counter
+from time import perf_counter
+from . import candle_cost_log as _cost
 from copy import deepcopy
 
 import torch
@@ -75,6 +77,7 @@ class CoverageService(ShadowService):
                 if packet['identity']!=identity or digest(packet['state'])!=sha:raise ValueError('Stale coverage reference')
                 peer.load_state_dict(packet['state'])
             else:peer.load_state_dict(reference)
+            gradient_start = perf_counter()
             x,y=data[owner];rows=[];weights=[]
             for c,n in sorted(request.items()):
                 g=torch.Generator().manual_seed(42+step*100003+(0 if c==target else owner*1009)+c*17)
@@ -92,6 +95,7 @@ class CoverageService(ShadowService):
                   torch.tensor(weights)).sum()
             grads=[g.detach() for g in torch.autograd.grad(loss,list(peer.parameters()))]
             if not all(torch.isfinite(g).all() for g in grads):raise FloatingPointError('Nonfinite coverage gradient')
+            _cost.PEER[owner]['expert_gradient_s'] += perf_counter() - gradient_start
             if owner!=receiver:
                 packet=self.send('coverage_gradient',dict(identity=identity,contributor=owner,gradients=grads))
                 if packet['identity']!=identity:raise ValueError('Stale coverage gradient')
@@ -99,13 +103,17 @@ class CoverageService(ShadowService):
             norm=float(sum(g.square().sum() for g in grads).sqrt())
             if owner not in (receiver,donor):extra_samples+=len(idx);extra_norm+=norm
             if owner==receiver:receiver_norm=norm
+            aggregate_start = perf_counter()
             for total,g in zip(global_gradient,grads):total.add_(g)
+            _cost.PEER[receiver]['expert_receiver_aggregate_s'] += perf_counter() - aggregate_start
             loss_sum+=float(loss.detach())
         if (positive,negative_samples)!=(128,128):raise ValueError('Matched sample budget violated')
+        aggregate_start = perf_counter()
         optimizer.zero_grad(set_to_none=True)
         for p,g in zip(model.parameters(),global_gradient):p.grad=g
         torch.nn.utils.clip_grad_norm_(model.parameters(),5.,error_if_nonfinite=True);optimizer.step()
         if not all(torch.isfinite(p).all() for p in model.parameters()):raise FloatingPointError('Nonfinite coverage model')
+        _cost.PEER[receiver]['expert_receiver_aggregate_s'] += perf_counter() - aggregate_start
         result=dict(loss=loss_sum,receiver_negative_gradient_norm=receiver_norm,
             extra_negative_samples=extra_samples,extra_negative_gradient_norm=extra_norm,
             positives=positive,negatives=negative_samples,selected=selected,proposed=proposed)

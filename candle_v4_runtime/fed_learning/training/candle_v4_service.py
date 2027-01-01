@@ -13,6 +13,7 @@ import time
 import numpy as np
 import torch
 
+from . import candle_cost_log as _cost
 from .candle_v4_bank import base_predictions, fuse, score_matrix
 from .candle_v4_coverage import CoverageService
 from .candle_v4_preflight import positive_neighbors
@@ -24,7 +25,7 @@ ARMS = ('coverage', 'no_aux', 'donor_only')
 
 class FullCoverageService:
     def __init__(self, spec, saved=None, authority=None):
-        if spec['version'] not in (VERSION, 'candle_v4_direct_prediction_fusion_v4', 'candle_v4_predicted_task_scoped_v5') or spec['seed'] != 42:
+        if spec['version'] not in (VERSION, 'candle_v4_direct_prediction_fusion_v4', 'candle_v4_predicted_task_scoped_v5', 'denice_v6_margin_top2') or spec['seed'] != 42:
             raise ValueError('Unregistered full development protocol')
         self.spec = deepcopy(spec)
         self.arms = tuple(spec.get('arms', ARMS))
@@ -140,7 +141,9 @@ class FullCoverageService:
                               for r in self.metadata_roles},input_sha256=self.spec['input_sha256'])
                 for arm in self.arms:
                     if self.bytes[arm]+len(pickle.dumps(metadata,protocol=5))<=self.spec['per_arm_bytes']:
+                        started_bytes = self.bytes[arm]
                         self._wire(arm,'discovery',metadata)
+                        _cost.packet('expert_discovery', peer, receiver, self.bytes[arm] - started_bytes)
         receipt=[]
         for key,entry in sorted(self.entries.items()):
             if entry['task']!=task:continue

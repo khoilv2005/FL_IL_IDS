@@ -93,7 +93,8 @@ from fed_learning.training.denice_delta_checkpoint import (
     update_checkpoint_index,
 )
 from fed_learning.training.denice_usage import compute_adapter_usage
-from fed_learning.training.denice_checkpoint_archive import compress_checkpoint, seal_task_archive
+from fed_learning.training.denice_checkpoint_archive import compress_checkpoint, seal_task_archive, storage_guard
+from fed_learning.training.candle_v5_round_snapshot import save_round_snapshot
 from fed_learning.training.checkpoint_state import (
     CHECKPOINT_SCHEMA_VERSION,
     restore_denice_state,
@@ -1499,6 +1500,9 @@ def _protect_plastic_fc2_rows_from_unsupported_peers(
     return protected, audit
 
 
+from fed_learning.training import candle_cost_log as _cost
+
+
 def _aggregate_round(
     *,
     client_ids: List[int],
@@ -1599,6 +1603,7 @@ def _aggregate_round(
     cgofed_peer_audit: Dict[int, Dict[str, Any]] = {}
 
     for idx, cid in enumerate(client_ids):
+        cost_start = time.perf_counter()
         neighbors = None
         if (
             use_context_edges
@@ -1857,6 +1862,8 @@ def _aggregate_round(
             and np.asarray(new_ages[cid][layer]).shape == np.asarray(old_ages[cid][layer]).shape
         }
 
+        _cost.PEER[cid]['native_peer_aggregate_s'] += time.perf_counter() - cost_start
+
     transfer_audit = {}
     transfer_controls = transfer_config(config)
     if transfer_controls['enabled']:
@@ -1874,12 +1881,14 @@ def _aggregate_round(
             models[cid].cpu()
 
     for cid in client_ids:
+        cost_start = time.perf_counter()
         models[cid].load_state_dict(new_states[cid], strict=False)
         models[cid].set_neuron_ages_state(new_ages[cid])
         update_freeze_masks(models[cid])
         if hasattr(models[cid], "freeze_bn_for_mature"):
             models[cid].freeze_bn_for_mature()
         models[cid].to(device)
+        _cost.PEER[cid]['native_peer_aggregate_s'] += time.perf_counter() - cost_start
 
     capacity_after_aggregation = {
         int(cid): _capacity_debug(models[cid]) for cid in client_ids
@@ -1977,6 +1986,10 @@ def _aggregate_round(
                       p90=float(np.quantile(peer_counts,.9)) if peer_counts else 0.,
                       max=max(peer_counts,default=0),zero_peer_fraction=float(np.mean(np.asarray(peer_counts)==0)) if peer_counts else 0.)
     state_bytes={cid:sum(t.numel()*t.element_size() for t in state.values()) for cid,state in old_states.items()}
+    for receiver, group in groups.items():
+        for sender in group:
+            if sender != receiver:
+                _cost.packet('native_dense', sender, receiver, state_bytes[sender])
     return {
         "training_cluster_mode": 'threshold_neighborhood' if paper_graph else 'adaptive_ap',
         "global_cluster_K": None if paper_graph else int(len(set(labels.tolist()))),
@@ -2510,7 +2523,8 @@ def run_decentralized_denice_il(config: Dict[str, Any]) -> Dict[str, Any]:
     checkpoint_format = str(config.get("denice_checkpoint_format", "full")).lower()
     if checkpoint_format not in {"full", "delta"}:
         raise ValueError("denice_checkpoint_format must be 'full' or 'delta'.")
-    if config.get('denice_archive_checkpoints',False) and (checkpoint_format!='delta' or checkpoint_every!=1):
+    archive_interval = rounds_per_task if config.get('candle_v5_round_snapshots') else 1
+    if config.get('denice_archive_checkpoints',False) and (checkpoint_format!='delta' or checkpoint_every!=archive_interval):
         raise ValueError('Task ZIP archiving requires delta checkpoints every round')
     batch_size = int(config.get("batch_size", 128))
     eval_batch_size = int(config.get("eval_batch_size", 8192))
@@ -2661,7 +2675,10 @@ def run_decentralized_denice_il(config: Dict[str, Any]) -> Dict[str, Any]:
         cluster_history = _resume_clone(resume_state.get("cluster_history") or [])
         adapter_history = _resume_clone(resume_state.get("adapter_history") or [])
         debug_history = _resume_clone(resume_state.get("debug_history") or [])
+        requested_task = task_start
         task_start = int(resume_state["meta"]["resume_from_task"])
+        if config.get('candle_v4_original_train') and task_start != requested_task:
+            raise ValueError(f'Checkpoint resumes at Task {task_start}, requested Task {requested_task}')
         if not 0 <= task_start <= task_end < num_tasks:
             raise ValueError("Checkpoint resume task is outside requested task range")
         _restore_rng_state(resume_state.get("rng_state"))
@@ -2691,7 +2708,7 @@ def run_decentralized_denice_il(config: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError('Cannot silently disable APPLIANCE while resuming its checkpoint')
     v4_shadow = None
     if config.get('candle_v4_full_service'):
-        if config['candle_v4_full_service'].get('version') == 'candle_v4_predicted_task_scoped_v5':
+        if config['candle_v4_full_service'].get('version') == 'denice_v6_margin_top2':
             from fed_learning.training.candle_v4_original_train import OriginalTrainService
             service_type = OriginalTrainService
         else:
@@ -3328,6 +3345,7 @@ def run_decentralized_denice_il(config: Dict[str, Any]) -> Dict[str, Any]:
                     history.setdefault('bn_calibration', []).append(
                         {'task': task_id, 'round': round_id, 'client_id': cid, **audit})
             for cid in active_ids:
+                refresh_started = time.perf_counter()
                 context_detectors[cid].mark_router_stale("encoder_changed_after_aggregation")
                 if config.get('denice_memory_policy', 'references') in ('sketches', 'local_replay'):
                     _update_local_nice_context_memory(
@@ -3335,14 +3353,17 @@ def run_decentralized_denice_il(config: Dict[str, Any]) -> Dict[str, Any]:
                         clients[cid].y_train, task_id, context_detectors[cid].episode_classes[task_id], str(device), fit_router=True,
                     )
                     context_detectors[cid].mark_router_fresh(task_id=task_id, round_id=round_id)
+                _cost.PEER[cid]['router_refresh_s'] += time.perf_counter() - refresh_started
             if router_replay_controls['enabled']:
-                cluster_summary['router_replay'] = {
-                    cid: refresh_replay_router(context_detectors[cid], models[cid], replay_memories.get(cid),
-                                               clients[cid].X_train, clients[cid].y_train, task_id,
-                                               router_replay_controls, seed=int(config.get('seed', 42)) + cid,
-                                               round_id=round_id)
-                    for cid in active_ids
-                }
+                cluster_summary['router_replay'] = {}
+                for cid in active_ids:
+                    replay_started = time.perf_counter()
+                    cluster_summary['router_replay'][cid] = refresh_replay_router(
+                        context_detectors[cid], models[cid], replay_memories.get(cid),
+                        clients[cid].X_train, clients[cid].y_train, task_id,
+                        router_replay_controls, seed=int(config.get('seed', 42)) + cid,
+                        round_id=round_id)
+                    _cost.PEER[cid]['router_refresh_s'] += time.perf_counter() - replay_started
             router_refresh: Dict[int, Dict[str, float]] = {}
             router_refresh_start = time.perf_counter()
             should_refresh_router = bool(
@@ -3431,9 +3452,17 @@ def run_decentralized_denice_il(config: Dict[str, Any]) -> Dict[str, Any]:
                     models, context_detectors, clients, active_ids, cluster_summary,
                     _seen_classes(data_loader, task_id))
 
+            expert_bytes_before = v4_shadow.bytes['coverage'] if v4_shadow else 0
+            expert_start = time.perf_counter()
             if v4_shadow:
                 cluster_summary['candle_v4_shadow'] = v4_shadow.after_round(
                     task_id, round_id, models, context_detectors, clients, active_ids, cluster_summary)
+
+            expert_bytes = v4_shadow.bytes['coverage'] - expert_bytes_before if v4_shadow else 0
+            _cost.finish_round(output_dir, task_id, round_id, active_ids, client_round_debug,
+                               aggregation_time, expert_bytes,
+                               cluster_summary['dense_model_transfer_upper_bound_bytes'],
+                               time.perf_counter() - expert_start if v4_shadow else 0.0)
 
             round_record = {
                 "task": task_id,
@@ -3789,6 +3818,11 @@ def run_decentralized_denice_il(config: Dict[str, Any]) -> Dict[str, Any]:
                           flush=True)
 
             if appliance_service or v4_shadow or config.get('candle_v4_native_fixture'):
+                if config.get('candle_v5_round_snapshots'):
+                    ids = sorted(models)
+                    save_round_snapshot(output_dir, task_id, round_id, config, ids,
+                        {cid: _cpu_state_dict(models[cid]) for cid in ids},
+                        _client_algorithm_states(ids, models, context_detectors), v4_shadow)
                 # Full resume state every round; retain a single atomic latest
                 # copy. Existing delta artifacts preserve earlier round models
                 # without multiplying full federation continuation disk usage.
@@ -3811,6 +3845,8 @@ def run_decentralized_denice_il(config: Dict[str, Any]) -> Dict[str, Any]:
                 torch.save(state, temporary)
                 os.replace(temporary, os.path.join(output_dir, 'continuation_state_latest.pt'))
                 del state
+                if config.get('candle_v5_round_snapshots'):
+                    storage_guard(output_dir, config.get('denice_checkpoint_storage_budget_gib'))
                 if (config.get('appliance_smoke_stop_after_round') == [task_id, round_id] or
                         config.get('candle_v4_stop_after_round') == [task_id, round_id]):
                     return dict(output_dir=output_dir, smoke_stopped=True, task=task_id, round=round_id)
@@ -3954,7 +3990,7 @@ def run_decentralized_denice_il(config: Dict[str, Any]) -> Dict[str, Any]:
 
         if v4_shadow and hasattr(v4_shadow, 'finish_task'):
             completion_key = ('candle_v4_task_completion' if config.get('candle_v4_full_service', {}).get('version') ==
-                              'candle_v4_predicted_task_scoped_v5' else 'candle_v4_gate')
+                              'denice_v6_margin_top2' else 'candle_v4_gate')
             cluster_summary[completion_key] = v4_shadow.finish_task(
                 task_id, models, context_detectors, clients, active_ids, cluster_summary)
         if appliance_probe:
@@ -4218,7 +4254,8 @@ def run_decentralized_denice_il(config: Dict[str, Any]) -> Dict[str, Any]:
                 os.replace(temporary, os.path.join(output_dir, 'continuation_state_latest.pt'))
             print(f"  DeNICE continuation state saved: {continuation_path}")
         if config.get('denice_archive_checkpoints',False):
-            seal_task_archive(output_dir,task_id,budget_gib=config.get('denice_checkpoint_storage_budget_gib'))
+            completed = list(range(rounds_per_task)) if config.get('candle_v5_round_snapshots') else None
+            seal_task_archive(output_dir, task_id, budget_gib=config.get('denice_checkpoint_storage_budget_gib'), completed_rounds=completed)
         _write_phase_outputs(
             output_dir, history, cluster_history, adapter_history, debug_history, config, task_id
         )

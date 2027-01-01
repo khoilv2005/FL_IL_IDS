@@ -50,7 +50,7 @@ def compress_checkpoint(path,level=6,budget_gib=None):
     return target
 
 
-def seal_task_archive(root,task_id,level=6,budget_gib=None):
+def seal_task_archive(root,task_id,level=6,budget_gib=None,completed_rounds=None):
     """Merge all task checkpoints; retain individual round ZIPs until verified."""
     root=Path(root);prefix=f'checkpoint_task_{task_id}_'
     parts=sorted(p for p in root.glob(f'{prefix}*.zip') if p.name!=f'checkpoint_task_{task_id}_all_rounds.zip')
@@ -82,7 +82,8 @@ def seal_task_archive(root,task_id,level=6,budget_gib=None):
             combined.write(path,path.relative_to(root).as_posix())
         if not rounds:raise ValueError('Task archive has no rounds')
         combined.writestr('checkpoint_archive_manifest.json',json.dumps(dict(task_id=task_id,checksums=checksums,
-            completed_rounds=sorted(rounds),checkpoint=f'checkpoint_task_{task_id}_round_{max(rounds)}.pt',
+            completed_rounds=sorted(rounds) if completed_rounds is None else completed_rounds,
+            archived_rounds=sorted(rounds),checkpoint=f'checkpoint_task_{task_id}_round_{max(rounds)}.pt',
             full_terminal_checkpoint=f'checkpoint_task_{task_id}.pt' if (root/f'checkpoint_task_{task_id}.pt') in extra else None,
             continuation_checkpoint=f'continuation_state_task_{task_id}.pt' if (root/f'continuation_state_task_{task_id}.pt') in extra else None),indent=2))
     _verify(temporary,checksums);os.replace(temporary,target)

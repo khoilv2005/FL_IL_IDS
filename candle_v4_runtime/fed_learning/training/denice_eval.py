@@ -125,6 +125,7 @@ def _mask_logits_to_classes(
 
 INFERENCE_POLICIES = {
     "pred_hard",
+    "margin_top2",
     "pred_adapter_nomask",
     "oracle_adapter_nomask",
     "oracle_hard",
@@ -167,6 +168,7 @@ def _denice_routed_logits_with_episodes(
     routing_diagnostics: Optional[Dict[str, int]] = None,
     adaptive_high_confidence: float = 0.75,
     adaptive_low_confidence: float = 0.45,
+    candidate_batches=None,
 ) -> Tuple[torch.Tensor, Optional[np.ndarray]]:
     """Return logits from the same routed path used for DeNICE prediction.
 
@@ -216,7 +218,9 @@ def _denice_routed_logits_with_episodes(
         out = _mask_logits_to_allowed(out, ~unseen)
         return out, None
 
-    if policy == "pred_hard":
+    if policy == "margin_top2":
+        mode, adapter_source, mask_source = "topk", "predicted", "predicted"
+    elif policy == "pred_hard":
         mode, adapter_source, mask_source = "hard", "predicted", "predicted"
     elif policy == "pred_adapter_nomask":
         mode, adapter_source, mask_source = "nomask", "predicted", "none"
@@ -250,7 +254,12 @@ def _denice_routed_logits_with_episodes(
 
     # Per-sample top-k episode indices (only needed for the topk rule).
     topk_eps: Optional[np.ndarray] = None
-    if mode == "topk" and chain_probs is not None and chain_probs.ndim == 2:
+    if policy == "margin_top2":
+        from .denice_v6 import candidates
+        topk_eps = candidates(episodes, chain_probs, seen_classes)
+        if candidate_batches is not None:
+            candidate_batches.append(topk_eps)
+    elif mode == "topk" and chain_probs is not None and chain_probs.ndim == 2:
         k = max(1, int(route_topk))
         topk_eps = np.argsort(-chain_probs, axis=1)[:, :k]
     elif mode == "adaptive" and chain_probs is not None and chain_probs.ndim == 2:

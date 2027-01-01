@@ -10,14 +10,18 @@ from .candle_v4_service import FullCoverageService
 from .candle_v4_preflight import positive_neighbors
 from .candle_v4_shadow import digest,native_fingerprint
 
-VERSION='candle_v4_predicted_task_scoped_v5'
+from .denice_v6 import VERSION, LEGACY
 
 
 def validate_original_config(config):
     required=dict(denice_clean_roles_dir=None,candle_v4_original_train=True,denice_router_mode='binary_cosine',
         denice_clustering_mode='paper',denice_similarity_threshold=.8,denice_validation_fraction=0.0,
         denice_post_task_eval=False,denice_eval_final_round=False,denice_eval_terminal_state_only=True,
-        rounds_per_task=20,task_end=5,num_clients=100,seed=42)
+        rounds_per_task=20,num_clients=100,seed=42)
+    if not 0 <= config.get('task_start', 0) <= config['task_end'] <= 5:
+        raise ValueError('Expected 0 <= task_start <= task_end <= 5')
+    if bool(config.get('candle_v4_terminal_full_test')) != (config['task_end'] == 5):
+        raise ValueError('Full TEST requires Task 5')
     for name,value in required.items():
         if config.get(name)!=value:raise ValueError(f'Original TRAIN V4 requires {name}={value!r}')
     if config.get('denice_max_train_samples_per_client') or config.get('denice_max_batches_per_epoch'):
@@ -27,7 +31,7 @@ def validate_original_config(config):
 
 class OriginalTrainService(FullCoverageService):
     def __init__(self,spec,saved=None):
-        if (spec.get('version')!=VERSION or spec.get('arms') not in (['coverage'],[]) or
+        if (spec.get('version') not in (VERSION, LEGACY) or spec.get('arms') not in (['coverage'],[]) or
                 spec.get('fixed_threshold')!=.5 or spec.get('activation_policy')!='training_only_unverified'):
             raise ValueError('Original TRAIN protocol requires one coverage bank or native-only baseline')
         self.sampling_cache={};self.count_cache={}
@@ -159,7 +163,7 @@ class OriginalTrainService(FullCoverageService):
         for key,status in self.status[arm].items():
             if key[0]==receiver and status=='ACTIVE':
                 cert=self.certificates[arm][key]
-                if (cert['version']!=VERSION or cert['quality_status']!='UNVERIFIED' or
+                if (cert['version']!=self.spec['version'] or cert['quality_status']!='UNVERIFIED' or
                         cert['acceptance_type']!='training_only_unverified'):
                     raise ValueError('Wrong provisional activation receipt')
                 engine=self.engines[arm][key]
@@ -204,7 +208,7 @@ class OriginalTrainService(FullCoverageService):
         path=Path(self.spec['output_dir'])/'candle_v4_development_report.json'
         report=json.loads(path.read_text(encoding='utf-8'))
         report.update(data_protocol=VERSION,train_fraction=1.0,local_validation_fraction=0.0,
-                      prediction_fusion='predicted_task_scoped',acceptance_gate=False,
+                      prediction_fusion='margin_top2_guarded',acceptance_gate=False,
                       validation_metrics_status='NOT_MEASURED',activation_policy='training_only_unverified',
                       quality_status='UNVERIFIED',statistical_safety_certificate=False,
                       external_roles_created=False,shadow_native_models=0,expert_arms=list(self.arms),
