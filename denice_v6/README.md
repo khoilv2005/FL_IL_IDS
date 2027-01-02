@@ -1,5 +1,28 @@
 # DENICE V6 · 100 client trên Kaggle
 
+## V6.1 · Đánh giá checkpoint có sẵn
+
+[DENICE_V61_100_EVAL_KAGGLE.ipynb](DENICE_V61_100_EVAL_KAGGLE.ipynb) đã chọn sẵn hai output V5 bị ngắt và resume, dataset 100 client, T5 sau hợp nhất. Bật Internet, GPU và chạy tất cả các ô. Giữ nguyên ba input như phiên bản Kaggle chạy Oracle. Thư mục mặc định là `denice_v61_eval_v5_proto_guard`. Với đầu vào V6 cũ, đặt `INPUT_VERSION="v6"` và `RECOVER_V5=False`.
+
+| Policy riêng của V6.1 | Cách chọn task | Dữ liệu bổ sung |
+|---|---|---|
+| `proto_guard` | Giữ tuyến V5 khi prototype thiếu bằng chứng. Nếu có đủ bằng chứng, dùng task của prototype gần nhất | Các file TRAIN thuộc những client và lớp đã thấy |
+| `strict_hard` | Chọn một task bằng detector gốc và giới hạn nhãn theo task | Không cần tạo prototype |
+| `oracle_strict` | Dùng task thật để chẩn đoán. Kiểm tra số lỗi chéo task bằng 0 | Task thật từ nhãn TEST |
+
+Khi thiếu hồ sơ task, V6.1 chỉ cho phép các nhãn của task được chọn, kể cả bốn nhãn cuối T5. Với `proto_guard`, nếu task đó trùng với task đề xuất, nhãn gần nhất thay cho đầu ra native thiếu hồ sơ. Không tạo thêm adapter hoặc giả định client từng học task đó. Expert chỉ được đổi nhãn trong một task với ngưỡng V5. Chỉ số native trong chế độ này bao gồm cả dự đoán thay thế trước bước expert.
+
+### Quy trình đánh giá
+
+- V6.1 giữ nguyên trọng số và chi phí train gốc. `proto_guard` là thí nghiệm hậu huấn luyện có truy cập lại TRAIN. Không so sánh như một phương pháp chỉ dùng checkpoint. Để đo phần thay đổi của router, so sánh với `strict_hard` trên cùng mốc, cùng client và cùng cách chia TEST.
+- Mỗi client lấy tối đa 200 hàng cho mỗi lớp có ít nhất 5 mẫu, tách khoảng 20% để hiệu chỉnh router. Từ phần còn lại tạo tối đa 4 tâm mỗi lớp mỗi client trong không gian 39 đặc trưng sau biến đổi asinh. Mô phỏng chia sẻ các tâm có nhãn trong bộ nhớ. Không xuất mẫu TRAIN hoặc tâm ra báo cáo. Đây là mô phỏng trao đổi bổ sung ngoài giao thức train ban đầu.
+- Độ tin cậy dựa trên chênh lệch tương đối giữa khoảng cách tới tâm gần nhất và tâm gần nhất của task khác. Chọn ngưỡng thấp nhất trên lưới có ít nhất 50 mẫu hiệu chỉnh và độ chính xác chọn task tối thiểu 85% cho task đề xuất. Nếu không đạt, giữ tuyến gốc. Dữ liệu hiệu chỉnh tách khỏi phần tạo tâm, nhưng có thể đã được mô hình gốc dùng trong train. Không dùng nhãn TEST để chọn ngưỡng.
+- Trong `task_metrics.csv`, so sánh `base_route_accuracy` với `route_accuracy`, `route_rescued` với `route_broken` và `native_accuracy` với `accuracy`. Kiểm tra thêm `macro_f1`, `binary_fpr`, `attack_recall` và `missing_true_profile`. Xem `router_calibration.json` cùng hai CSV `router_cost_*` để biết thời gian và tải ước tính riêng cho bước trao đổi, không cộng lặp mỗi round. Chạy riêng từng policy, giữ output riêng.
+- `0/120 round` và `1/6 mốc sau hợp nhất` là kết quả đúng cho cấu hình mặc định. Chọn `TASKS=list(range(6))` để đo forgetting và BWT sau từng task. Thêm `ROUNDS=list(range(20))` để chạy cả 120 round. Khi dùng PREVIOUS, giữ nguyên TRAIN, TEST và policy.
+- Kiểm thử bằng `python -m pytest denice_v6/test_v6.py denice_v6/test_v61.py -q`. Notebook V6 cũ bên dưới vẫn ghim phiên bản ban đầu.
+
+## Phiên bản V6 gốc
+
 Nhánh này phát triển từ commit `70ab07d8` đã dùng cho V5. Hai notebook ghim cùng commit runtime và tự tải thư mục `candle_v4_runtime`. Bật Internet và GPU trên Kaggle. Các tên nội bộ `candle_v4` và `candle_v5_round_snapshots` được giữ để đọc đúng định dạng cũ.
 
 ## Thử trên checkpoint V5 hiện có
