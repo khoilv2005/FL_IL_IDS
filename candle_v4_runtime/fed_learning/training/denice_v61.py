@@ -146,6 +146,8 @@ def build_router(data, ids, size, device, *, extension=None):
                           centres=len(local), fit_s=time.perf_counter() - tick))
     router = PrototypeRouter(centres, labels, size, device)
     if extension is not None:
+        if hasattr(extension, 'encode_prototypes'):
+            extension.encode_prototypes(centres, labels, costs)
         extension.fit()
     total = np.zeros((router.ntasks, len(router.grid), 2), dtype=np.int64)
     # float32 x 39 plus one int32 label. Costs estimate a single summary
