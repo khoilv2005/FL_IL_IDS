@@ -1,5 +1,28 @@
 # DENICE V6 · 100 client trên Kaggle
 
+## V6.2 · So sánh với V6.1 trên cùng checkpoint
+
+Import [DENICE_V62_100_EVAL_KAGGLE.ipynb](DENICE_V62_100_EVAL_KAGGLE.ipynb) vào Kaggle, giữ dataset 100 client và hai output train V5 như lần chạy V6.1. Bật GPU và Internet. Với preset này, giữ `INPUT_VERSION="v5"`, `RECOVER_V5=True`, `POLICY="hybrid_guard"`. Thư mục kết quả là `denice_v62_eval_v5_hybrid_guard`. Chỉ nạp checkpoint tin cậy.
+
+| Phạm vi | TASKS | ROUNDS | INCLUDE_BOUNDARIES |
+|---|---|---|---|
+| Thử nhanh cuối T5 (mặc định) | `[5]` | `[]` | `True` |
+| Sáu mốc để đánh giá BWT và forgetting | `list(range(6))` | `[]` | `True` |
+| 120 round và sáu mốc sau hợp nhất | `list(range(6))` | `list(range(20))` | `True` |
+
+Nếu phải chia nhiều phiên, gắn output eval V6.2 trước đó, đặt `PREVIOUS` trỏ đến thư mục chứa training_cost.json của cùng phiên bản, giữ nguyên các input train và dataset. Đặt phạm vi cần hoàn thành. Các báo cáo hợp lệ được chép sang output và bỏ qua khi suy luận. Kiểm tra coverage.csv trước khi kết luận đã đủ tất cả mốc.
+
+### Phương pháp và giới hạn
+
+- Tại mỗi task, đọc lại TRAIN thuộc client và lớp đã thấy. Giữ nguyên cách chia mẫu của V6.1. Tối đa 200 mẫu cho mỗi cặp client và lớp, tách 1/5 để hiệu chỉnh. Backbone hoặc expert có thể từng học phần này. Đây là đánh giá sau train có truy cập lại dữ liệu lịch sử. Cần ghi rõ điều kiện này khi so sánh với phương pháp học liên tục cấm đọc lại dữ liệu.
+- V6.1 dùng tối đa 4 trung bình mỗi cặp. V6.2 bổ sung tối đa 32 trung bình từ cùng phần fit, mỗi nhóm có ít nhất 4 mẫu. Mô hình Extra Trees gồm 64 cây học từ các trung bình này. Không xuất mẫu hay mô hình vào các CSV. Việc chia sẻ trung bình không cung cấp bảo đảm riêng tư vi sai.
+- Mỗi ngưỡng được chọn từ lưới cố định trên phần TRAIN hiệu chỉnh. Trong router_calibration.json, forest_counts chứa các task trước, rồi từng lớp. Bốn cột lần lượt là số được chọn, số đúng, số được chọn và số đúng sau khi gán trọng số theo số mẫu TRAIN của cặp client và lớp. Yêu cầu cho task là ít nhất 40 mẫu, precision 75% và precision có trọng số 82%. Với lớp là 25 mẫu, 80% và 90%. Riêng BENIGN, số tấn công bị đề xuất thành BENIGN có trọng số phải ở mức tối đa 0,2% số tấn công hiệu chỉnh. Đây là tiêu chí chọn ngưỡng, không đảm bảo tỷ lệ bỏ sót trên TEST.
+- V6.1 là mốc đối chứng và phương án dự phòng. Khi detector ủng hộ tuyến V6.1 với chênh lệch hai điểm cao nhất từ 0,50, phiếu task mới phải đạt ít nhất 0,85 hoặc có đề xuất lớp đủ mạnh cùng task. Để đổi một dự đoán BENIGN sang tấn công cần đề xuất lớp đạt cả ngưỡng riêng và 0,95. Nhánh V6.2 chạy lại adapter và Expert Fusion cho các tuyến thay đổi. Sau đó mới áp dụng đề xuất lớp đủ mạnh trong task đã chọn. Ngưỡng null tắt riêng đề xuất tương ứng.
+- Trong v61_vs_v62_by_task.csv, lọc client_id=ALL để đọc kết quả gộp. So sánh cả T2, T5, Macro F1, binary_fpr và attack_recall. Các cột v61_* trong task_metrics.csv là đối chứng. Đọc native_accuracy, post_expert_accuracy rồi accuracy để phân biệt ảnh hưởng của Expert và bước hiệu chỉnh lớp.
+- Chi phí train và chi phí router được báo cáo riêng. Phần byte của router ước tính gửi trung bình và số đếm rồi nhận bộ trung bình và ngưỡng chung một lần mỗi task. Thời gian fit rừng cây đo một lần trong mô phỏng. Chưa tính nhân bản huấn luyện rừng ở 100 client, giao thức mạng hoặc nhiều chặng. Thời gian eval gồm cả nhánh đối chứng. Không cộng thời gian hoặc byte của các lần chạy lại như các round train mới.
+
+Chạy `python -m pytest denice_v6 -q` để kiểm tra cả ba phiên bản.
+
 ## V6.1 · Đánh giá checkpoint có sẵn
 
 [DENICE_V61_100_EVAL_KAGGLE.ipynb](DENICE_V61_100_EVAL_KAGGLE.ipynb) đã chọn sẵn hai output V5 bị ngắt và resume, dataset 100 client, T5 sau hợp nhất. Bật Internet, GPU và chạy tất cả các ô. Giữ nguyên ba input như phiên bản Kaggle chạy Oracle. Thư mục mặc định là `denice_v61_eval_v5_proto_guard`. Với đầu vào V6 cũ, đặt `INPUT_VERSION="v6"` và `RECOVER_V5=False`.
