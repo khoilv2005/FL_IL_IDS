@@ -26,12 +26,12 @@ def local_classes(detector, task, size):
     return [label for label in allowed if label in local]
 
 
-def _split_centres(x):
-    """At most four local means. Never send a one-example cluster."""
+def _split_centres(x, depth=2):
+    """Split local groups into means of at least four rows."""
     if len(x) < 4:
         return []
     groups = [x]
-    for _ in range(2):
+    for _ in range(depth):
         children = []
         for group in groups:
             axis = group.var(axis=0).argmax()
@@ -44,7 +44,7 @@ def _split_centres(x):
     return [g.mean(axis=0) for g in groups]
 
 
-def _local_summary(path, cid, size):
+def _local_summary(path, cid, size, *, extra=None):
     # Stable disjoint indices per class. No inferred labels from activation order.
     with np.load(path, allow_pickle=False) as src:
         y = src['y_train'].reshape(-1)
@@ -65,6 +65,8 @@ def _local_summary(path, cid, size):
             cut = len(rows) // 5
             calibration.append((label, rows[:cut].copy()))
             fit = np.arcsinh(rows[cut:])
+            if extra is not None:
+                extra(label, fit, len(idx))
             local = _split_centres(fit)
             centres.extend(local)
             labels.extend([label] * len(local))
@@ -128,26 +130,32 @@ class PrototypeRouter:
                     break
 
 
-def build_router(data, ids, size, device):
+def build_router(data, ids, size, device, *, extension=None):
     """Offline simulation. Only class-labelled summaries and counts cross clients."""
     started = time.perf_counter()
     centres, labels, held, costs = [], [], {}, []
     for cid in sorted(ids):
         tick = time.perf_counter()
         path = Path(data) / f'client_{cid}_train.npz'
-        local, classes, held[cid], fit_n = _local_summary(path, cid, size)
+        extra = extension.collect(cid) if extension is not None else None
+        local, classes, held[cid], fit_n = _local_summary(path, cid, size, extra=extra)
         centres.extend(local)
         labels.extend(classes)
         costs.append(dict(client_id=int(cid), fit_rows=fit_n,
                           calibration_rows=sum(len(x) for _, x in held[cid]),
                           centres=len(local), fit_s=time.perf_counter() - tick))
     router = PrototypeRouter(centres, labels, size, device)
+    if extension is not None:
+        extension.fit()
     total = np.zeros((router.ntasks, len(router.grid), 2), dtype=np.int64)
     # float32 x 39 plus one int32 label. Costs estimate a single summary
     # exchange and global distribution, not measured traffic of the V5 run.
     for row in costs:
         tick = time.perf_counter()
-        counts = router.calibration_counts(held.pop(row['client_id']))
+        rows = held.pop(row['client_id'])
+        counts = router.calibration_counts(rows)
+        if extension is not None:
+            extension.accumulate(row['client_id'], rows)
         total += counts
         row.update(calibration_s=time.perf_counter() - tick,
                    estimated_upload_bytes=160 * row['centres'] + counts.nbytes,
@@ -163,12 +171,15 @@ def build_router(data, ids, size, device):
                  grid=router.grid.tolist(), calibration_counts=total.tolist(),
                  thresholds=[float(v) if v <= 1 else None for v in router.thresholds],
                  wall_s=time.perf_counter() - started)
+    if extension is not None:
+        extension.finish(audit, digest)
+        audit['wall_s'] = time.perf_counter() - started
     return router, audit
 
 
 @torch.no_grad()
 @_preserve_inference_state
-def predict(model, detector, inputs, size, router=None, *, oracle_tasks=None):
+def predict(model, detector, inputs, size, router=None, *, oracle_tasks=None, evidence=False):
     """Select one task, then apply only that task's adapter and class mask."""
     if oracle_tasks is not None and router is not None:
         raise ValueError('Oracle and prototype modes are separate')
@@ -176,8 +187,10 @@ def predict(model, detector, inputs, size, router=None, *, oracle_tasks=None):
     x = inputs.to(next(model.parameters()).device)
     n = len(x)
     base = np.full(n, -1, dtype=np.int64)
+    scores = None
     if getattr(detector, 'episode_classes', {}) and getattr(detector, 'activation_memory', {}):
-        base = _route_episodes_with_scores(model, x, detector)[0].astype(np.int64)
+        base, scores = _route_episodes_with_scores(model, x, detector)
+        base = base.astype(np.int64)
     routes = base.copy()
     hint = np.full(n, -1, dtype=np.int64)
     if oracle_tasks is not None:
@@ -190,6 +203,17 @@ def predict(model, detector, inputs, size, router=None, *, oracle_tasks=None):
         routes[prefer] = hint[prefer] // 6
     if routes.shape != (n,) or (routes < 0).any() or (routes * 6 >= size).any():
         raise ValueError('No supported task route. Check the detector and checkpoint.')
+    prediction, missing = classify(model, detector, x, size, routes, hint if router is not None else None)
+    result = prediction, routes, base, missing
+    return (*result, scores) if evidence else result
+
+
+@torch.no_grad()
+@_preserve_inference_state
+def classify(model, detector, x, size, routes, hint):
+    """Run adapters only for the supplied input-derived routes."""
+    model.eval()
+    n = len(x)
     prediction = np.empty(n, dtype=np.int64)
     missing = np.zeros(n, dtype=bool)
     for task in np.unique(routes):
@@ -197,7 +221,7 @@ def predict(model, detector, inputs, size, router=None, *, oracle_tasks=None):
         local = local_classes(detector, int(task), size)
         if not local:
             missing[idx] = True
-            if router is not None:
+            if hint is not None:
                 use = hint[idx] // 6 == task
                 prediction[idx[use]] = hint[idx[use]]
                 idx = idx[~use]
@@ -208,4 +232,4 @@ def predict(model, detector, inputs, size, router=None, *, oracle_tasks=None):
         logits = model(x.index_select(0, torch.as_tensor(idx, device=x.device)))
         best = logits[:, allowed].argmax(dim=1).cpu().numpy()
         prediction[idx] = np.asarray(allowed)[best]
-    return prediction, routes, base, missing
+    return prediction, missing
